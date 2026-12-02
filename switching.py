@@ -1,10 +1,11 @@
 """Switching : allumer ou éteindre des périphériques, et régler la confidentialité
-(version 0.4).
+(version 0.5).
 
 Deux parties :
 
-1. Les périphériques (souris, claviers, webcams, micros, sorties du son,
-   Bluetooth, Wi-Fi, disques externes et clés USB).
+1. Les périphériques (souris, claviers, manettes de jeu, joysticks et
+   throttles, webcams, micros, sorties du son, Bluetooth, Wi-Fi, disques
+   externes et clés USB).
    PC Fit ne montre qu'une liste sûre. Il ne montre JAMAIS :
        - le disque où est installé Windows, ni celui où se trouve PC Fit,
        - la carte graphique,
@@ -76,6 +77,12 @@ FABRICANTS = {
     "152D": "JMicron", "174C": "ASMedia", "05E3": "Genesys",
     "090C": "Silicon Motion", "13FE": "Phison", "1F75": "Innostor",
     "0E8D": "MediaTek", "0A12": "Cambridge Silicon Radio", "8086": "Intel",
+    # Manettes, joysticks, throttles et volants
+    "045E": "Microsoft", "054C": "Sony", "057E": "Nintendo",
+    "044F": "Thrustmaster", "06A3": "Saitek", "0738": "Mad Catz",
+    "231D": "VKB", "3344": "Virpil", "4098": "Winwing", "0E6F": "PDP",
+    "0F0D": "Hori", "2DC8": "8BitDo", "28DE": "Valve", "24C6": "PowerA",
+    "0EB7": "Fanatec", "16D0": "Simucube",
 }
 
 # Noms trop vagues donnés par Windows : on cherche mieux
@@ -84,11 +91,28 @@ NOMS_VAGUES = (
     "périphérique usb composite", "hid-compliant mouse", "souris hid",
     "hid keyboard device", "périphérique clavier hid", "usb receiver",
     "périphérique d'interface utilisateur", "usb device",
+    "hid-compliant game controller", "contrôleur de jeu compatible hid",
+    "hid-compliant vendor-defined device",
+    "périphérique conforme aux spécifications hid défini par le fournisseur",
 )
 
 MOTS_CLAVIER = ("keyboard", "clavier", "keypad")
 MOTS_RECEPTEUR = ("receiver", "récepteur", "dongle", "unifying", "lightspeed",
                   "nano", "wireless")
+MOTS_SOURIS_CLAVIER = ("mouse", "souris", "keyboard", "clavier", "keypad")
+
+# Manettes de jeu : Windows leur donne une « étiquette d'usage » HID qui ne
+# dépend pas de la langue (4 = joystick, 5 = manette, 8 = multi-axes).
+USAGE_JEU = re.compile(r"HID_DEVICE_UP:0001_U:000([458])", re.I)
+CLASSES_XBOX = ("XnaComposite", "XboxComposite")
+# Le nom dit-il ce que c'est ? (cherché dans l'ordre)
+SORTES_JEU = (
+    (("throttle", "manette des gaz"), "Simulation de vol (throttle)"),
+    (("rudder", "pedal", "palonnier"), "Simulation de vol (palonnier)"),
+    (("joystick", "hotas", "flight", "warthog", "gladiator", "t.16000",
+      "t16000", "x52", "x56"), "Simulation de vol (joystick)"),
+    (("wheel", "volant"), "Volant de jeu"),
+)
 
 
 # ---------- Mémoire de ce que PC Fit a éteint ----------
@@ -151,7 +175,7 @@ def guillemets(texte):
 
 SCRIPT_LISTE = r"""
 $classes = 'Mouse','Keyboard','HIDClass','USB','Bluetooth','Camera','Image',
-           'AudioEndpoint','DiskDrive','Net'
+           'AudioEndpoint','DiskDrive','Net','XnaComposite','XboxComposite'
 $tous = @(Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue |
           Where-Object { $classes -contains $_.Class })
 $ids = @($tous | ForEach-Object { $_.InstanceId })
@@ -159,7 +183,7 @@ $props = @{}
 if ($ids.Count -gt 0) {
     Get-PnpDeviceProperty -InstanceId $ids -ErrorAction SilentlyContinue -KeyName `
         'DEVPKEY_Device_ContainerId','DEVPKEY_Device_Parent',
-        'DEVPKEY_Device_BusReportedDeviceDesc' |
+        'DEVPKEY_Device_BusReportedDeviceDesc','DEVPKEY_Device_HardwareIds' |
     ForEach-Object {
         if (-not $props.ContainsKey($_.InstanceId)) { $props[$_.InstanceId] = @{} }
         if ($_.Data) { $props[$_.InstanceId][$_.KeyName] = "$($_.Data)" }
@@ -176,6 +200,7 @@ $appareils = @(foreach ($d in $tous) {
         conteneur = "$($p['DEVPKEY_Device_ContainerId'])"
         parent = "$($p['DEVPKEY_Device_Parent'])"
         produit = "$($p['DEVPKEY_Device_BusReportedDeviceDesc'])"
+        materiel = "$($p['DEVPKEY_Device_HardwareIds'])"
     }
 })
 $wifi = @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue |
@@ -209,6 +234,55 @@ def nouvel_element(cle, nom, fonction, categorie, noeuds, allume,
     }
 
 
+def racines_de(membres):
+    # Les « racines » : le haut de l'objet, branché sur l'ordinateur.
+    # Les éteindre éteint tout l'objet.
+    ids = {a["id"].upper() for a in membres}
+    return [
+        a for a in membres
+        if a["parent"].upper() not in ids
+        and a["id"].upper().startswith(("USB\\", "BTHENUM\\", "BTHLE"))
+    ]
+
+
+def meilleur_nom(racines, membres):
+    for a in racines + membres:
+        for candidat in (a.get("produit"), a.get("nom")):
+            if not est_vague(candidat):
+                return candidat.strip()
+    return ""
+
+
+def est_manette(membres):
+    # Vrai si cet objet physique est une manette, un joystick, un throttle...
+    # Une souris ou un clavier qui aurait aussi cette étiquette reste une
+    # souris ou un clavier (on regarde son nom).
+    jeu = any(
+        a["classe"] in CLASSES_XBOX or USAGE_JEU.search(a.get("materiel") or "")
+        for a in membres
+        if not a["id"].upper().startswith(("ROOT\\", "SWD\\"))
+    )
+    if not jeu:
+        return False
+    souris_clavier = any(a["classe"] in ("Mouse", "Keyboard") for a in membres)
+    if souris_clavier and contient(meilleur_nom(racines_de(membres), membres),
+                                   MOTS_SOURIS_CLAVIER):
+        return False
+    return True
+
+
+def sorte_de_manette(nom, membres):
+    for mots, fonction in SORTES_JEU:
+        if contient(nom, mots):
+            return fonction
+    usages = set()
+    for a in membres:
+        usages.update(USAGE_JEU.findall(a.get("materiel") or ""))
+    if "4" in usages and "5" not in usages:
+        return "Manette ou joystick"
+    return "Manette de jeu"
+
+
 def lire_peripheriques():
     # Renvoie la liste des périphériques qu'on peut allumer et éteindre.
     # Chaque élément est un dictionnaire (voir nouvel_element).
@@ -234,30 +308,40 @@ def lire_peripheriques():
             conteneurs.setdefault(conteneur, []).append(a)
 
     for conteneur, membres in conteneurs.items():
+        # --- Manettes de jeu, joysticks, throttles, volants ---
+        if est_manette(membres):
+            racines = racines_de(membres)
+            if not racines:
+                continue
+            nom = meilleur_nom(racines, membres)
+            xbox = [a for a in racines if a["classe"] in CLASSES_XBOX]
+            if xbox and xbox[0]["nom"]:
+                nom = xbox[0]["nom"]  # « Contrôleur XBOX 360 pour Windows »
+            fonction = sorte_de_manette(nom, membres)
+            bluetooth = racines[0]["id"].upper().startswith("BTH")
+            if bluetooth:
+                fonction += " (Bluetooth)"
+            if not contient(nom, ("xbox",)):
+                nom = avec_fabricant(nom or "Manette de jeu",
+                                     *(a["id"] for a in racines))
+            elements.append(nouvel_element(
+                "manette:" + conteneur, nom, fonction, "manette",
+                [a["id"] for a in racines],
+                all(a["code"] != DESACTIVE for a in racines),
+                bluetooth=bluetooth,
+            ))
+            continue
+
         a_souris = any(a["classe"] == "Mouse" for a in membres)
         a_clavier = any(a["classe"] == "Keyboard" for a in membres)
         if not (a_souris or a_clavier):
             continue
         if any(a["classe"] == "AudioEndpoint" for a in membres):
             continue  # un casque avec des touches de volume, pas un clavier
-        ids = {a["id"].upper() for a in membres}
-        # Les « racines » : le haut de l'objet, branché sur l'ordinateur.
-        # Les éteindre éteint tout l'objet.
-        racines = [
-            a for a in membres
-            if a["parent"].upper() not in ids
-            and a["id"].upper().startswith(("USB\\", "BTHENUM\\", "BTHLE"))
-        ]
+        racines = racines_de(membres)
         if not racines:
             continue
-        nom = ""
-        for a in racines + membres:
-            for candidat in (a.get("produit"), a.get("nom")):
-                if not est_vague(candidat):
-                    nom = candidat.strip()
-                    break
-            if nom:
-                break
+        nom = meilleur_nom(racines, membres)
         bluetooth = racines[0]["id"].upper().startswith("BTH")
         texte = nom.lower()
         if a_souris and a_clavier and contient(texte, MOTS_RECEPTEUR):
@@ -390,7 +474,8 @@ def lire_peripheriques():
         copie["allume"] = False
         elements.append(copie)
 
-    ordre = ["entree", "camera", "micro", "son", "bluetooth", "wifi", "disque"]
+    ordre = ["entree", "manette", "camera", "micro", "son", "bluetooth",
+             "wifi", "disque"]
     elements.sort(key=lambda e: (ordre.index(e["categorie"]), e["nom"].lower()))
     for e in elements:
         e["internes"] = internes
