@@ -1,0 +1,25 @@
+# PC Fit - fichiers à ne PAS mettre sur GitHub
+
+# Python
+__pycache__/
+*.pyc
+
+# Fabrication de l'exe et de l'installateur (on les met dans une Release)
+build/
+dist/
+Installateur/
+
+# Anciennes versions gardées en local
+save/
+
+# Données personnelles créées par PC Fit sur chaque PC
+Rapports/
+Historique/
+parametres.json
+actions.json
+maintenance_rapide.json
+
+# Windows et VS Code
+Thumbs.db
+desktop.ini
+.vscode/
